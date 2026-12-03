@@ -104,9 +104,9 @@ class TestStore:
     def test_schema_idempotent_and_user_version(self, tmp_path: Path) -> None:
         db = tmp_path / "sub" / "ecc.db"
         s1 = Store(db)
-        assert s1.user_version() == 3
+        assert s1.user_version() == 4
         s2 = Store(db)
-        assert s2.user_version() == 3
+        assert s2.user_version() == 4
 
     def test_project_crud_and_baseline(self, temp_store: Store) -> None:
         p = temp_store.upsert_project(

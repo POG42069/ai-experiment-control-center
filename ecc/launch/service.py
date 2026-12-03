@@ -33,6 +33,8 @@ from ecc.store import Store
 BUSY_STATUSES: frozenset[str] = frozenset({"QUEUED", "RUNNING"})
 PLAN_MAX_AGE_SECONDS = 600.0  # 10 minutes
 MAX_COMMAND_LENGTH = 500
+MAX_DATASET_SOURCES = 10
+_DATASET_REF_RE = re.compile(r"[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9-]{2,49}")
 
 
 class LaunchRefused(RuntimeError):
@@ -60,6 +62,16 @@ def _normalize_runner_status(raw: str | None) -> str:
     return s
 
 
+def _parse_dataset_sources_row(raw: Any) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    if isinstance(raw, str):
+        return tuple(part.strip() for part in raw.split(",") if part.strip())
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(part).strip() for part in raw if str(part).strip())
+    return ()
+
+
 @dataclass
 class LaunchRequest:
     account: str
@@ -75,6 +87,7 @@ class LaunchRequest:
     requirements_file: str = ""
     preflight: bool = False
     source: str = "ui"
+    dataset_sources: tuple[str, ...] = ()
 
 
 @dataclass
@@ -103,6 +116,7 @@ class LaunchPlan:
     summary: str
     request: LaunchRequest
     source: str = "ui"
+    dataset_sources: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +143,7 @@ class LaunchPlan:
             "consumes_gpu_quota": self.consumes_gpu_quota,
             "summary": self.summary,
             "source": self.source,
+            "dataset_sources": list(self.dataset_sources),
         }
 
 
@@ -153,6 +168,7 @@ class LaunchRecord:
     url: str | None
     message: str
     source: str = "ui"
+    dataset_sources: tuple[str, ...] = ()
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> LaunchRecord:
@@ -176,6 +192,7 @@ class LaunchRecord:
             url=row.get("url"),
             message=str(row.get("message") or ""),
             source=str(row.get("source") or "ui"),
+            dataset_sources=_parse_dataset_sources_row(row.get("dataset_sources")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -199,6 +216,7 @@ class LaunchRecord:
             "url": self.url,
             "message": self.message,
             "source": self.source,
+            "dataset_sources": list(self.dataset_sources),
         }
 
 
@@ -356,6 +374,56 @@ class LaunchService:
 
         return "NOT_CREATED"
 
+    def _validate_dataset_sources(
+        self,
+        raw_sources: Any,
+        owner: str,
+        nickname: str,
+    ) -> tuple[str, ...]:
+        if raw_sources is None:
+            return ()
+        if isinstance(raw_sources, (str, bytes)):
+            raise LaunchRefused(
+                "dataset_sources must be a sequence of 'owner/slug' strings, not a bare string"
+            )
+        try:
+            items = list(raw_sources)
+        except TypeError as exc:
+            raise LaunchRefused(
+                "dataset_sources must be an iterable of 'owner/slug' strings"
+            ) from exc
+        if not items:
+            return ()
+
+        cred_refs = set(self.credentials_dataset_sources(owner, nickname))
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw_ref in items:
+            if not isinstance(raw_ref, str):
+                raise LaunchRefused(
+                    f"Invalid dataset ref {raw_ref!r}: expected 'owner/slug' string"
+                )
+            ref = raw_ref.strip().lower()
+            if not _DATASET_REF_RE.fullmatch(ref):
+                raise LaunchRefused(
+                    f"Invalid dataset ref {raw_ref!r}: must match 'owner/slug' "
+                    "(owner [a-z0-9][a-z0-9_-]*, slug [a-z0-9][a-z0-9-]{2,49})"
+                )
+            if ref in cred_refs:
+                raise LaunchRefused(
+                    f"Dataset ref {ref!r} is the credentials dataset and is attached automatically; "
+                    "do not pass it via --dataset"
+                )
+            if ref not in seen:
+                seen.add(ref)
+                deduped.append(ref)
+
+        if len(deduped) > MAX_DATASET_SOURCES:
+            raise LaunchRefused(
+                f"Too many dataset sources ({len(deduped)}); maximum allowed is {MAX_DATASET_SOURCES}"
+            )
+        return tuple(deduped)
+
     def plan_launch(
         self,
         request: LaunchRequest,
@@ -437,6 +505,10 @@ class LaunchService:
                 f"Command exceeds maximum length of {MAX_COMMAND_LENGTH} characters ({len(cmd)})"
             )
 
+        dataset_sources = self._validate_dataset_sources(
+            request.dataset_sources, owner, request.account
+        )
+
         # Repo / branch / commit validation & resolution
         try:
             repo = validate_repo(request.repo)
@@ -478,6 +550,15 @@ class LaunchService:
         timeout_h_str = f"{request.timeout_hours:g}h ({timeout_s}s)"
         quota_label = "YES (consumes GPU/TPU quota)" if consumes_gpu_quota else "NO (CPU only)"
         mode_label = "preflight" if request.preflight else request.monitor_mode
+        datasets_label = ", ".join(dataset_sources) if dataset_sources else "(none)"
+        owner_lower = owner.strip().lower()
+        warning_lines = [
+            f"Warning      : dataset {ref} is owned by {ds_owner}, not the launch account {owner}: "
+            f"it must be shared with {owner} or public"
+            for ref in dataset_sources
+            for ds_owner in (ref.split("/", 1)[0],)
+            if ds_owner != owner_lower
+        ]
         summary = "\n".join(
             [
                 f"Account      : {request.account} (owner: {owner})",
@@ -485,10 +566,12 @@ class LaunchService:
                 f"Source       : {repo}@{branch} ({commit_info.short_sha} - {commit_info.message_first_line})",
                 f"Command      : {cmd}",
                 f"Accelerator  : {effective_accelerator}",
+                f"Datasets     : {datasets_label}",
                 f"Timeout      : {timeout_h_str}",
                 f"Monitor mode : {mode_label}",
                 f"Project      : {project or '(none)'}",
                 f"GPU quota    : {quota_label}",
+                *warning_lines,
             ]
         )
 
@@ -517,6 +600,7 @@ class LaunchService:
             summary=summary,
             request=request,
             source=effective_source,
+            dataset_sources=dataset_sources,
         )
 
     def save_plan(self, plan: LaunchPlan) -> dict[str, Any]:
@@ -548,6 +632,7 @@ class LaunchService:
             "consumes_gpu_quota": bool(plan.consumes_gpu_quota),
             "summary": plan.summary,
             "source": plan.source,
+            "dataset_sources": list(plan.dataset_sources),
         }
         payload_json = json.dumps(payload, ensure_ascii=False)
         self.store.save_pending_plan(
@@ -589,6 +674,13 @@ class LaunchService:
         source = str(payload.get("source") or "ui")
         timeout_s = int(payload["timeout_s"])
         timeout_hours = float(payload.get("timeout_hours", timeout_s / 3600.0))
+        raw_ds = payload.get("dataset_sources")
+        if raw_ds is None:
+            dataset_sources: tuple[str, ...] = ()
+        elif isinstance(raw_ds, (list, tuple)):
+            dataset_sources = tuple(str(x).strip().lower() for x in raw_ds if str(x).strip())
+        else:
+            raise LaunchRefused(f"Corrupt pending launch plan '{plan_id}': invalid dataset_sources")
         req = LaunchRequest(
             account=str(payload["account"]),
             repo=str(payload["repo"]),
@@ -603,6 +695,7 @@ class LaunchService:
             requirements_file=str(payload.get("requirements_file") or ""),
             preflight=bool(payload.get("preflight", False)),
             source=source,
+            dataset_sources=dataset_sources,
         )
         return LaunchPlan(
             launch_id=str(payload["launch_id"]),
@@ -629,6 +722,7 @@ class LaunchService:
             summary=str(payload.get("summary") or ""),
             request=req,
             source=source,
+            dataset_sources=dataset_sources,
         )
 
     def mark_plan_executed(self, plan_id: str) -> bool:
@@ -696,6 +790,8 @@ class LaunchService:
             )
 
         wheel_bytes = self._wheel_builder()
+        cred_sources = self.credentials_dataset_sources(plan.owner, plan.account)
+        combined_datasets = tuple(dict.fromkeys((*cred_sources, *plan.dataset_sources)))
         runner_params = RunnerParams(
             launch_id=plan.launch_id,
             account=plan.account,
@@ -713,7 +809,7 @@ class LaunchService:
             wandb_credential_label=self.settings.launch.wandb_credential_label,
             github_credential_label=self.settings.launch.github_credential_label,
             accelerator=plan.accelerator,
-            dataset_sources=self.credentials_dataset_sources(plan.owner, plan.account),
+            dataset_sources=combined_datasets,
         )
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="ecc-launch-"))
@@ -753,6 +849,7 @@ class LaunchService:
             url=push_res.url,
             message=redact(push_res.message),
             source=effective_source,
+            dataset_sources=plan.dataset_sources,
         )
 
         if push_res.ok:

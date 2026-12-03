@@ -33,6 +33,7 @@ param(
   [string]$Requirements = 'requirements.txt',
   [switch]$NoRequirements,
   [string]$MonitorMode = 'script',
+  [string[]]$Dataset = @(),
   [switch]$PlanOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -45,10 +46,16 @@ $planArgs = @('-m', 'ecc.cli', 'launch', 'plan', '--account', $Account, '--repo'
   '--commit', $Commit, '--command', $Cmd, '--project', $Project, '--run-name', $RunName,
   '--accelerator', $Accelerator, '--timeout-hours', ([string]$TimeoutHours), '--monitor-mode', $MonitorMode)
 if (-not $NoRequirements) { $planArgs += @('--requirements', $Requirements) }
+if ($null -ne $Dataset) {
+  foreach ($ds in $Dataset) { $planArgs += @('--dataset', $ds) }
+}
 $plan = (& $py @planArgs | Out-String | ConvertFrom-Json)
 if (-not $plan.plan_id) { throw "launch plan failed" }
 Write-Host $plan.summary
 Write-Host ("Requirements : {0}" -f $(if ($NoRequirements) { 'NONE (-NoRequirements)' } else { $Requirements }))
+if ($plan.summary -notmatch '(?m)^Datasets\s*:') {
+  Write-Host ("Datasets     : {0}" -f $(if ($Dataset -and $Dataset.Count -gt 0) { $Dataset -join ', ' } else { '(none)' }))
+}
 Write-Host ("PLAN_ID {0}" -f $plan.plan_id)
 if ($PlanOnly) { Write-Host 'PLAN_ONLY - not executed'; return }
 $res = (& $py -m ecc.cli launch execute --plan-id $plan.plan_id | Out-String | ConvertFrom-Json)

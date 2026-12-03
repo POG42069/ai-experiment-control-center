@@ -11,11 +11,11 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from ecc.redact import redact
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_V1_SQL = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -181,6 +181,17 @@ class Store:
                             "ALTER TABLE launches ADD COLUMN source TEXT NOT NULL DEFAULT 'ui'"
                         )
                     conn.executescript(_SCHEMA_V3_SQL)
+                    current_version = 3
+                if current_version < 4:
+                    cols = {
+                        str(r[1])
+                        for r in conn.execute("PRAGMA table_info(launches)").fetchall()
+                    }
+                    if "dataset_sources" not in cols:
+                        conn.execute(
+                            "ALTER TABLE launches ADD COLUMN dataset_sources TEXT NOT NULL DEFAULT ''"
+                        )
+                    conn.execute("PRAGMA user_version = 4")
         finally:
             self._close(conn)
 
@@ -535,6 +546,11 @@ class Store:
             "url": row["url"],
             "message": row["message"],
             "source": row["source"] if "source" in row.keys() and row["source"] else "ui",
+            "dataset_sources": (
+                str(row["dataset_sources"])
+                if "dataset_sources" in row.keys() and row["dataset_sources"] is not None
+                else ""
+            ),
         }
 
     def record_launch(
@@ -557,6 +573,7 @@ class Store:
         url: str | None = None,
         message: str = "",
         source: str = "ui",
+        dataset_sources: Sequence[str] | str = "",
         launch_id: str | None = None,
         created_at: str | None = None,
     ) -> dict[str, Any]:
@@ -564,6 +581,10 @@ class Store:
         ts = created_at or _now_iso()
         safe_msg = redact(message)
         src = (source or "ui").strip() or "ui"
+        if isinstance(dataset_sources, str):
+            ds_str = dataset_sources.strip()
+        else:
+            ds_str = ",".join(str(x).strip() for x in dataset_sources if str(x).strip())
         conn = self._connect()
         try:
             with conn:
@@ -572,8 +593,8 @@ class Store:
                     INSERT INTO launches (
                         id, created_at, account, kernel_ref, repo, branch, commit_sha,
                         command, accelerator, timeout_s, monitor_mode, project, run_name,
-                        preflight, ok, version, url, message, source
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        preflight, ok, version, url, message, source, dataset_sources
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         lid,
@@ -595,6 +616,7 @@ class Store:
                         url,
                         safe_msg,
                         src,
+                        ds_str,
                     ),
                 )
             row = conn.execute("SELECT * FROM launches WHERE id = ?", (lid,)).fetchone()

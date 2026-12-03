@@ -242,6 +242,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional requirements file path relative to repo root",
     )
     lp_plan.add_argument(
+        "--dataset",
+        dest="datasets",
+        action="append",
+        default=[],
+        help="Extra Kaggle dataset to attach (owner/slug); repeatable",
+    )
+    lp_plan.add_argument(
         "--preflight",
         dest="preflight",
         action="store_true",
@@ -326,6 +333,7 @@ def _handle_launch(args: argparse.Namespace, read_service: Service) -> int:
             requirements_file=args.requirements,
             preflight=bool(args.preflight),
             source="claude",
+            dataset_sources=tuple(args.datasets or ()),
         )
         plan = launch_service.plan_launch(req, source="claude")
         saved = launch_service.save_plan(plan)

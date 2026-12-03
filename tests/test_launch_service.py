@@ -261,13 +261,13 @@ default_wandb_project = "shared-task-4"
         conn.close()
 
         s1 = Store(db)
-        assert s1.user_version() == 3
+        assert s1.user_version() == 4
         assert len(s1.list_accounts()) == 1
         assert s1.list_accounts()[0]["username"] == "olduser"
 
         # Re-open is idempotent
         s2 = Store(db)
-        assert s2.user_version() == 3
+        assert s2.user_version() == 4
 
         # delete_account works
         assert s2.delete_account("kaggle-old") is True
@@ -529,13 +529,13 @@ class TestCliLaunchAndSourcePersistence:
         conn.close()
 
         store = Store(db)
-        assert store.user_version() == 3
+        assert store.user_version() == 4
         legacy = store.get_launch("legacy-1")
         assert legacy is not None
         assert legacy["source"] == "ui"
 
         # Re-open is idempotent
         store2 = Store(db)
-        assert store2.user_version() == 3
+        assert store2.user_version() == 4
         assert store2.get_pending_plan("missing") is None
         assert store2.list_dataset_uploads() == []
