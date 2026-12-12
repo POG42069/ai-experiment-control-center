@@ -47,9 +47,11 @@ allowed_accelerators = ["NvidiaTeslaT4", "TpuV5E8", "none"]
 # Maximum allowed Kaggle session timeout in hours.
 max_timeout_hours = 12
 
-# Kaggle Secrets labels (NOT secret values!) attached to the runner notebook in the Kaggle UI.
+# Kaggle Secrets / ecc_credentials.json labels (NOT secret values!).
 wandb_credential_label = "WANDB_API_KEY"
 github_credential_label = "GITHUB_TOKEN"
+# Optional Hugging Face credential label (exported as HF_TOKEN when present).
+hf_credential_label = "HF_TOKEN"
 
 # Optional default W&B project name for launched runs.
 default_wandb_project = ""

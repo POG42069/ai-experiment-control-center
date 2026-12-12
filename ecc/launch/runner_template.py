@@ -57,6 +57,7 @@ class RunnerParams:
     preflight: bool = False
     wandb_credential_label: str = "WANDB_API_KEY"
     github_credential_label: str = "GITHUB_TOKEN"
+    hf_credential_label: str = "HF_TOKEN"
     wheel_filename: str = "experiment_monitor-0.1.0-py3-none-any.whl"
     accelerator: str = "none"
     dataset_sources: tuple[str, ...] = ()
@@ -153,6 +154,7 @@ def render_runner(params: RunnerParams, wheel_b64: str) -> str:
         ACCELERATOR = {params.accelerator!r}
         WANDB_CREDENTIAL_LABEL = {params.wandb_credential_label!r}
         GITHUB_CREDENTIAL_LABEL = {params.github_credential_label!r}
+        HF_CREDENTIAL_LABEL = {params.hf_credential_label!r}
         WHEEL_FILENAME = {params.wheel_filename!r}
 
         WHEEL_B64 = __WHEEL_B64_PLACEHOLDER__
@@ -331,6 +333,8 @@ def render_runner(params: RunnerParams, wheel_b64: str) -> str:
             creds = _load_credentials_file()
             wandb_key = creds.get(WANDB_CREDENTIAL_LABEL) or _get_kaggle_secret(WANDB_CREDENTIAL_LABEL)
             github_token = creds.get(GITHUB_CREDENTIAL_LABEL) or _get_kaggle_secret(GITHUB_CREDENTIAL_LABEL)
+            hf_token = creds.get(HF_CREDENTIAL_LABEL) or _get_kaggle_secret(HF_CREDENTIAL_LABEL)
+            print(f"[ECC] HF token: {{'present' if hf_token else 'absent'}}", flush=True)
 
             if not wandb_key:
                 print(
@@ -341,7 +345,7 @@ def render_runner(params: RunnerParams, wheel_b64: str) -> str:
                 )
                 return 3
 
-            active_secrets = [s for s in (wandb_key, github_token) if s]
+            active_secrets = [s for s in (wandb_key, github_token, hf_token) if s]
 
             # 2. Checkout exact commit SHA into /kaggle/working/src
             work_dir = Path("/kaggle/working") if Path("/kaggle/working").is_dir() else Path.cwd()
@@ -411,7 +415,7 @@ def render_runner(params: RunnerParams, wheel_b64: str) -> str:
                         flush=True,
                     )
 
-            # 4. Prepare child environment with ECC_* defaults + WANDB_API_KEY
+            # 4. Prepare child environment with ECC_* defaults + WANDB_API_KEY (+ optional HF_TOKEN)
             child_env = dict(os.environ)
             ecc_env = {{
                 "ECC_PROJECT": PROJECT,
@@ -425,6 +429,9 @@ def render_runner(params: RunnerParams, wheel_b64: str) -> str:
                 "ECC_RUN_NAME": RUN_NAME,
                 "WANDB_API_KEY": wandb_key,
             }}
+            if hf_token:
+                ecc_env["HF_TOKEN"] = hf_token
+                ecc_env["HUGGING_FACE_HUB_TOKEN"] = hf_token
             child_env.update(ecc_env)
             os.environ.update(ecc_env)
 
@@ -466,6 +473,7 @@ def render_runner(params: RunnerParams, wheel_b64: str) -> str:
 
                 login_ok = bool(wandb.login(key=wandb_key, relogin=True))
                 print(f"[ECC] W&B login check: {{login_ok}}", flush=True)
+                print(f"[ECC] HF token check: {{'present' if hf_token else 'absent'}}", flush=True)
                 print("[ECC] Preflight completed (no training started).", flush=True)
                 return 0
 

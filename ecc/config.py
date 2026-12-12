@@ -67,6 +67,7 @@ class LaunchSettings:
     max_timeout_hours: int = 12
     wandb_credential_label: str = "WANDB_API_KEY"
     github_credential_label: str = "GITHUB_TOKEN"
+    hf_credential_label: str = "HF_TOKEN"
     default_wandb_project: str = ""
     # Private Kaggle dataset holding ecc_credentials.json (Kaggle Secrets are not delivered to
     # API-pushed versions). Placeholders {owner}/{account}; empty string disables it.
@@ -292,6 +293,10 @@ def load_config(config_path: str | Path | None = None) -> Settings:
     if not isinstance(github_cred_label, str):
         raise ConfigError("launch.github_credential_label must be a string")
 
+    hf_cred_label = launch_raw.get("hf_credential_label", "HF_TOKEN")
+    if not isinstance(hf_cred_label, str):
+        raise ConfigError("launch.hf_credential_label must be a string")
+
     default_wandb_project = launch_raw.get("default_wandb_project", "")
     if not isinstance(default_wandb_project, str):
         raise ConfigError("launch.default_wandb_project must be a string")
@@ -309,6 +314,7 @@ def load_config(config_path: str | Path | None = None) -> Settings:
         max_timeout_hours=max_timeout_hours,
         wandb_credential_label=wandb_cred_label.strip(),
         github_credential_label=github_cred_label.strip(),
+        hf_credential_label=hf_cred_label.strip(),
         default_wandb_project=default_wandb_project.strip(),
     )
 
