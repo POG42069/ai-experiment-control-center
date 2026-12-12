@@ -10,6 +10,83 @@ store, so run them **in a real terminal tab** (not Claude's sandbox), from any d
 | `watch.ps1` | Poll Kaggle kernel status + W&B run state every N s, append lines to a log | Read the log with a snapshot Monitor (never `tail -f`). `-Once` for a single check. |
 | `fetch_artifacts.py` | Download W&B artifacts with the ECC W&B key | Run with `.venv\Scripts\python.exe` of ECC (needs `keyring`). Cache goes inside the output's parent dir, `skip_cache=True`. |
 | `schedule_task.ps1` | Register a one-shot Windows Task Scheduler task (e.g. launch after the Saturday 07:00 quota reset) | Wakes the PC, runs late if missed. Only on explicit user request. Check the result afterwards. |
+| `colab.ps1` | Multi-account native-Windows wrapper around official `google-colab-cli` (`.venv-colab`) for `colab-1`, `colab-2`, … | Isolates each account's ADC token (`%LOCALAPPDATA%\ai-ecc\colab\<acc>\adc.json`) and `sessions.json` (never inside git). Commands: `-Account colab-1 login`, `whoami`, `usage`, `sessions`, `new -s <name> --gpu A100`, `run`, `exec`, `stop`. Works across all projects! |
+| `launch_colab.ps1` + `colab_bootstrap.py` | End-to-end tracked Colab Pro job launcher (parallel to `launch.ps1` for Kaggle) | Checks `usage` (0 CU), allocates `--gpu A100|H100|L4|T4|G4` (or `-ReuseSession`), securely uploads W&B/GitHub/HF secrets (never on CLI or in `history.jsonl`, immediately wiped on read), clones exact `-Commit`, caches `requirements.txt`, streams output with redaction, and **always auto-stops the VM** in `finally` on exit or error (unless `-KeepSession` succeeds). Supports `-PlanOnly` (0 CU). |
+| `launch_vast.ps1` + `vast_launch.py` + `vast_bootstrap.py` | Budget-guarded Vast.ai GPU launcher (A100/H100 80 GB on-demand) | Requires explicit `-MaxHours` and `-MaxUsd`, enforces credit/price/spend guards before and during runs, uploads secrets via wiped temp JSON over SSH/SCP, runs detached, and **always destroys** (`destroy_instance`, never `stop`) in `finally`. Supports `-PlanOnly` ($0). |
 
 Before every launch: copy the shape of the last successful launch (`python -m ecc.cli launch history`), then after the
-push check QUEUED at 30–60 s and that the log got past model loading.
+push check QUEUED with `python -m ecc.cli launch status --account <acc>` twice, ~45 s and ~2 min after the push (the
+watcher polls only every 3 min), and that the log got past model loading.
+
+## Credentials dataset (`<owner>/ecc-credentials`)
+
+Each Kaggle account has a PRIVATE dataset `<owner>/ecc-credentials` containing `ecc_credentials.json`, managed by `scripts/setup_credentials_dataset.py`.
+
+To add or update an optional Hugging Face token (`HF_TOKEN`) on existing accounts without re-entering the GitHub token or rotating other keys, run from the ECC repo root:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\setup_credentials_dataset.py --accounts kaggle-1,kaggle-2 --add-hf-token
+```
+
+- Use a **fine-grained Hugging Face token** (`hf_...`) with **write access only to your own repos**.
+- The script reads the token from the clipboard, clears the clipboard, downloads each account's existing private `ecc-credentials` dataset into a temp dir, merges `HF_TOKEN` while preserving existing keys, publishes a new private dataset version, and wipes/deletes the temp dir. Accounts without an existing credentials dataset are skipped (`SKIP`).
+- For a full initial setup or key rotation that also includes an HF token, pass `--hf-token` without `--add-hf-token`.
+- At run time, the Kaggle runner exports `HF_TOKEN` (and `HUGGING_FACE_HUB_TOKEN`) only when present and redacts its value from logs.
+
+## Vast.ai GPU launcher (`launch_vast.ps1` / `vast_launch.py`)
+
+Rents on-demand Vast.ai GPUs (default 80 GB A100/H100) for workloads that exceed Kaggle/Colab VRAM. Vast.ai uses real prepaid credit, so follow these rules on every run:
+
+- **Explicit user approval required:** Always run `-PlanOnly` first and obtain the user's explicit approval with the chosen offer, `$/h`, and estimated max cost shown before launching any paid instance.
+- **Mandatory flags & cumulative global budget:** `-MaxHours` (`--max-hours`) and `-MaxUsd` (`--max-usd`) have no defaults. Before renting, the launcher refuses (exit `10`) if `dph_total * max_hours > max_usd`, `max_usd > available_credit - reserve_usd`, or the cheapest matching offer exceeds `-MaxDph`, and exits `11` if no offers match. Once running, **one global budget governs the entire `run`** across every instance and every phase (loading, SSH wait, warm-up, upload, detached launch, job, and destroy retries): wall-clock deadline is `--max-hours` measured from the first `create_instance` call, and cumulative spend sums `dph * (now_or_destroyed_at - created_at)` over every instance created in the run. The budget is checked before every create, before every retry/backoff sleep, inside every wait/poll loop, and between phases; on breach it logs `BUDGET_LIMIT ...`, destroys any active instance, and exits `13`. Before trying another offer after an earlier instance fails, remaining budget must cover at least `--min-remaining-minutes` (default `10`) at the next offer's `dph`, otherwise the launcher stops with exit `13`.
+- **Destroy, never stop:** Vast.ai keeps charging for disk storage while an instance is stopped; **only `destroy` stops all billing**. `vast_launch.py` never calls `stop_instance`; it always calls `destroy_instance` in `finally` (with 3 retries + `show_instances` verification, including on Ctrl-C or errors) and destroys automatically on budget breach (exit `13`) or if SSH is unreachable for >10 min (exit `12`).
+- **Fast-boot image, Python env & new defaults:** Defaults in `vast_launch.py` are `--image vastai/pytorch:@vastai-automatic-tag` (pre-cached on many Vast hosts for faster boot; overridable via `--image`), `--start-timeout-min 10` (was 15), and `--min-remaining-minutes 10`. To support both `vastai/*` venv images (`/venv/main/bin/python`) and `pytorch/pytorch` system-python images, the launcher starts `vast_bootstrap.py` with `/venv/main/bin/python` when executable else `python3`. Inside the instance, `vast_bootstrap.py` installs packages with `sys.executable -m pip --break-system-packages` (preserving image PyTorch) and prepends `dirname(sys.executable)` to child `PATH` so `python`/`python3` resolve to the torch interpreter.
+- **Batched upload, hard timeouts, retries & live heartbeats:** After SSH becomes ready, the launcher runs a 2-probe warm-up (`echo ok`, 10 s apart), stages secrets/job/bootstrap (+ optional monitor wheel) in a temp dir deleted in `finally`, and uploads them in one batched `scp` call with up to 5 retry attempts (10/20/30/45 s backoff, also used for detached launch). Every subprocess has a hard timeout (`ssh-keygen` 30 s, ssh probes 45 s, detached launch 120 s, job poll 60 s, batched `scp` 600 s, cleanup 60 s; timed-out commands are killed, logged, and retried as `rc=124`), and both `ssh` and `scp` pass `-o ServerAliveInterval=15 -o ServerAliveCountMax=4`. Every launcher log line is timestamped `[vast HH:MM:SS]`, and every wait loop emits a heartbeat at least every 60 s (`phase=... elapsed=...m spend≈$.../$...`).
+- **Exit codes:** `0` (or remote job exit code), `10` upfront budget refusal, `11` no matching offer / allocation failed, `12` job lost (SSH unreachable >10 min or PID exited without exitcode), `13` global budget/time limit hit (or remaining budget below `--min-remaining-minutes`), `14` upload exhausted (`UPLOAD_FAILED ...`), `15` unexpected fatal error (single redacted `[vast HH:MM:SS] FATAL <type>: <msg>` line after destroy), `130` Ctrl-C interrupt (after destroy).
+- **Keys & logs outside git:** The dedicated SSH key pair lives at `%LOCALAPPDATA%\ai-ecc\vast\ssh\id_ed25519` (created automatically if missing; never stored in the repo). Local redacted run logs live under `%LOCALAPPDATA%\ai-ecc\vast\logs\` (overridable via `-LogFile`). The Vast API key is stored in Windows Credential Manager (`vast:<nickname>`) and injected in-process only.
+
+### Setup (one time per machine)
+
+1. Create a Vast API key (console -> Keys). Least privilege is enough: User read, Instances read+write, Billing read.
+2. Copy the key, then run `.\.venv\Scripts\python.exe tools\save_vast_key.py` (reads the clipboard, clears it, stores
+   `ai-ecc / vast:vast-1` in Windows Credential Manager). Never paste the key into a chat or a command line.
+3. `.\.venv\Scripts\python.exe -m pip install vastai` (official CLI/SDK) and check with
+   `.\.venv\Scripts\python.exe tools\vast_check.py` (read-only: balance + cheapest 80 GB offers).
+
+### Lessons from the first live runs (2026-12-12, 4 smoke runs, ~0.6 USD total)
+
+- Back-to-back new SSH connections through `sshN.vast.ai` get closed -> upload everything in ONE batched scp, with retries.
+- `pytorch/pytorch` images can sit in `loading` for 15+ min (pulling a large image); `vastai/pytorch` is cached on many
+  hosts and booted in ~1-2 min. Some hosts go `offline` right away -> the launcher destroys and tries the next offer.
+- In `vastai/pytorch` the torch env is `/venv/main`; on Ubuntu 24.04 system Python, pip needs `--break-system-packages`
+  (PEP 668). The bootstrap handles both.
+- Time/spend limits must be GLOBAL (all offers, all phases incl. loading and SSH warm-up) and every ssh/scp call needs
+  a hard timeout: one run hung 16 min after "SSH ready" while billing before these guards existed.
+- Verified working chain: plan -> rent -> SSH ready -> batched upload -> exact-commit clone -> pip install
+  requirements -> command -> exit code -> destroy (A100 80GB PCIe, ~1 USD/h, whole smoke ~4 min).
+
+### Usage examples
+
+Plan only (`$0.00` spent — check balance, cheapest matching offer, and max cost):
+
+```powershell
+& .\tools\launch_vast.ps1 -Account vast-1 -Repo owner/my-repo -Branch exp/x `
+  -Commit 0123456789abcdef0123456789abcdef01234567 -Project my-proj -RunName smoke-moe `
+  -Cmd 'bash scripts/train.sh configs/smoke.yaml' -MaxHours 0.5 -MaxUsd 1.5 -PlanOnly
+```
+
+Paid smoke run (only after user approves the plan cost above):
+
+```powershell
+& .\tools\launch_vast.ps1 -Account vast-1 -Repo owner/my-repo -Branch exp/x `
+  -Commit 0123456789abcdef0123456789abcdef01234567 -Project my-proj -RunName smoke-moe `
+  -Cmd 'bash scripts/train.sh configs/smoke.yaml' -MaxHours 0.5 -MaxUsd 1.5
+```
+
+Check active instances and manual cleanup:
+
+```powershell
+.\.venv\Scripts\python.exe tools\vast_launch.py status --nickname vast-1
+.\.venv\Scripts\python.exe tools\vast_launch.py destroy --id 12345678 --nickname vast-1
+.\.venv\Scripts\python.exe tools\vast_launch.py cleanup --label-prefix ecc- --yes --nickname vast-1
+```
