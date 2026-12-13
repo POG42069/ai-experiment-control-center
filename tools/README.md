@@ -11,7 +11,7 @@ store, so run them **in a real terminal tab** (not Claude's sandbox), from any d
 | `fetch_artifacts.py` | Download W&B artifacts with the ECC W&B key | Run with `.venv\Scripts\python.exe` of ECC (needs `keyring`). Cache goes inside the output's parent dir, `skip_cache=True`. |
 | `schedule_task.ps1` | Register a one-shot Windows Task Scheduler task (e.g. launch after the Saturday 07:00 quota reset) | Wakes the PC, runs late if missed. Only on explicit user request. Check the result afterwards. |
 | `colab.ps1` | Multi-account native-Windows wrapper around official `google-colab-cli` (`.venv-colab`) for `colab-1`, `colab-2`, … | Isolates each account's ADC token (`%LOCALAPPDATA%\ai-ecc\colab\<acc>\adc.json`) and `sessions.json` (never inside git). Commands: `-Account colab-1 login`, `whoami`, `usage`, `sessions`, `new -s <name> --gpu A100`, `run`, `exec`, `stop`. Works across all projects! |
-| `launch_colab.ps1` + `colab_bootstrap.py` | End-to-end tracked Colab Pro job launcher (parallel to `launch.ps1` for Kaggle) | Checks `usage` (0 CU), allocates `--gpu A100|H100|L4|T4|G4` (or `-ReuseSession`), securely uploads W&B/GitHub/HF secrets (never on CLI or in `history.jsonl`, immediately wiped on read), clones exact `-Commit`, caches `requirements.txt`, streams output with redaction, and **always auto-stops the VM** in `finally` on exit or error (unless `-KeepSession` succeeds). Supports `-PlanOnly` (0 CU). |
+| `launch_colab.ps1` + `colab_bootstrap.py` | End-to-end tracked Colab Pro job launcher (parallel to `launch.ps1` for Kaggle) | Checks `usage` (0 CU), allocates `--gpu A100|H100|L4|T4|G4` (or `-ReuseSession`), optionally enforces a minimum VRAM guard (`-MinGpuMemGB`) and multi-hour retry wait (`-AllocWaitHours`, cycling `-FallbackGpu`), securely uploads W&B/GitHub/HF secrets (never on CLI or in `history.jsonl`, immediately wiped on read), clones exact `-Commit`, caches `requirements.txt`, streams output with redaction, and **always auto-stops the VM** in `finally` on exit or error (unless `-KeepSession` succeeds). Supports `-PlanOnly` (0 CU). |
 | `launch_vast.ps1` + `vast_launch.py` + `vast_bootstrap.py` | Budget-guarded Vast.ai GPU launcher (A100/H100 80 GB on-demand) | Requires explicit `-MaxHours` and `-MaxUsd`, enforces credit/price/spend guards before and during runs, uploads secrets via wiped temp JSON over SSH/SCP, runs detached, and **always destroys** (`destroy_instance`, never `stop`) in `finally`. Supports `-PlanOnly` ($0). |
 
 Before every launch: copy the shape of the last successful launch (`python -m ecc.cli launch history`), then after the
@@ -32,6 +32,25 @@ To add or update an optional Hugging Face token (`HF_TOKEN`) on existing account
 - The script reads the token from the clipboard, clears the clipboard, downloads each account's existing private `ecc-credentials` dataset into a temp dir, merges `HF_TOKEN` while preserving existing keys, publishes a new private dataset version, and wipes/deletes the temp dir. Accounts without an existing credentials dataset are skipped (`SKIP`).
 - For a full initial setup or key rotation that also includes an HF token, pass `--hf-token` without `--add-hf-token`.
 - At run time, the Kaggle runner exports `HF_TOKEN` (and `HUGGING_FACE_HUB_TOKEN`) only when present and redacts its value from logs.
+
+## Google Colab Pro launcher (`launch_colab.ps1`)
+
+Allocates and runs tracked ML jobs on Google Colab Pro with automatic session cleanup (`stop` in `finally`).
+
+- **Minimum GPU VRAM guard (`-MinGpuMemGB`, default `0` = disabled):** When `> 0` and `-Gpu` is not `none`, runs `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits` via `colab.ps1 exec` right after allocation (and when `-ReuseSession` is set), parses GPU 0 MiB as `MiB / 1024` GB, and prints `[ecc-colab] GPU check: <name> <X.X> GB (min <Y> GB) -> OK|REJECT`. Any value below `-MinGpuMemGB` or any failed/empty/unparsable query is rejected: freshly allocated sessions are immediately stopped before retrying (burning at most ~1 min of CU and never uploading secrets), while `-ReuseSession` throws a clear error without stopping the user's session.
+- **Long allocation wait (`-AllocWaitHours`, default `0` = count-based `-RetryAlloc`):** When `> 0`, retries both HTTP 503 allocation failures and VRAM guard rejections until elapsed wall time reaches `-AllocWaitHours` hours (printing attempt number, elapsed minutes, and remaining minutes on each retry). When `-FallbackGpu` is also set, the launcher cycles through the candidate GPU list repeatedly until the deadline, enforcing `-MinGpuMemGB` on every candidate. If the deadline expires without an accepted GPU, it throws `No GPU with >= <Y> GB after <H> h (<N> attempts)` with no session left running.
+- **`-PlanOnly`:** Prints `MinGpuMemGB` and `AllocWaitHours` in the execution plan and exits with `0` CU spent and no allocation.
+- **Recommended call for large models (80 GB A100 / 96 GB G4 only; `60` GB rejects A100 40 GB and L4):**
+
+```powershell
+& .\tools\launch_colab.ps1 -Account colab-1 -Repo owner/my-repo -Branch exp/x `
+  -Commit 0123456789abcdef0123456789abcdef01234567 -Project my-proj -RunName big-model `
+  -Cmd 'bash scripts/train.sh configs/big.yaml' `
+  -Gpu A100 -HighMem -MinGpuMemGB 60 -AllocWaitHours 4 -RetryDelaySeconds 60
+```
+
+  Add `-FallbackGpu G4` to alternate between A100 80 GB and G4 96 GB while waiting.
+- **Test-only environment overrides (offline tests only):** `ECC_COLAB_PS1` overrides the path to `colab.ps1` (used with a fake wrapper in `tests/test_colab_vram_guard.py`), and `ECC_COLAB_TEST_SECRETS_FILE` supplies a dummy secrets JSON file path so offline tests never read OS keyring or `gh` credentials.
 
 ## Vast.ai GPU launcher (`launch_vast.ps1` / `vast_launch.py`)
 
@@ -64,6 +83,21 @@ Rents on-demand Vast.ai GPUs (default 80 GB A100/H100) for workloads that exceed
   a hard timeout: one run hung 16 min after "SSH ready" while billing before these guards existed.
 - Verified working chain: plan -> rent -> SSH ready -> batched upload -> exact-commit clone -> pip install
   requirements -> command -> exit code -> destroy (A100 80GB PCIe, ~1 USD/h, whole smoke ~4 min).
+
+### Lessons from the first real project job (2026-12-12, 9B VLM candidate generation, 1h42m, exit 0)
+
+- Timeline on 1x A100 PCIe 80GB (1.096 USD/h): rent -> SSH ready ~35 s; requirements install ~30 s; HF/W&B downloads
+  (9B base + 1.6 GB adapter) ~3 min; GPU generation 64 min; CPU-side scoring 24 min + scorer self-test 7 min.
+- **Do not score on Vast.** CPU-bound steps (BERTScore self-test, final scoring) took ~31 of 102 min (~0.55 USD of GPU
+  rental doing CPU work). For paid GPUs, generate + upload candidates only, then score on the local machine / a free
+  CPU runner. Prefer a `--no-score`-style flag in the project's inference CLI.
+- **Real cost > launcher estimate.** The launcher's `spend` (dph x wall time) showed ~1.9 USD; the credit dropped by
+  ~2.4 USD. Disk and especially per-byte bandwidth (model downloads) are billed on top. Keep `--max-usd` with ~25-30%
+  headroom over `dph x hours`, and check the credit with `vast_check.py` after every run.
+- `causal_conv1d` is not in the image: Qwen3.5 (gated-delta-net) falls back to the slow PyTorch path. Consider adding it
+  to the project's Vast requirements (needs a matching CUDA build) before long jobs.
+- Large `gen_batch_size` is fine on 80 GB (52 sequences per pass for a 9B VLM at 768^2, no OOM), and the project's
+  own session deadline (stop + upload partial before `--max-hours`) is a useful second safety net.
 
 ### Usage examples
 
