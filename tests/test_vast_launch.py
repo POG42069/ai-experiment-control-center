@@ -267,6 +267,8 @@ def _make_fake_subproc(
     scp_success_stderr: str = "",
     ssh_ready_fail_count: int = 0,
     warmup_outcomes: list[int] | None = None,
+    cuda_probe_outcomes: list[int] | None = None,
+    cuda_probe_error_stderr: str = "UserWarning: Error 804: forward compatibility was attempted on non supported HW\nAssertionError: CUDA unavailable",
     launch_failures: int = 0,
     events: list[tuple[str, Any]] | None = None,
 ):
@@ -277,6 +279,7 @@ def _make_fake_subproc(
     scp_fails = {"remaining": scp_failures}
     launch_fails = {"remaining": launch_failures}
     warmup_queue = list(warmup_outcomes) if warmup_outcomes is not None else None
+    cuda_queue = list(cuda_probe_outcomes) if cuda_probe_outcomes is not None else None
 
     def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         argv_list = [str(x) for x in argv]
@@ -325,6 +328,17 @@ def _make_fake_subproc(
                         argv_list, rc, stdout="", stderr="Connection closed by proxy"
                     )
                 return subprocess.CompletedProcess(argv_list, 0, stdout="ok\n", stderr="")
+            if "__ECC_CUDA_OK__" in remote_cmd:
+                rc = cuda_queue.pop(0) if cuda_queue else 0
+                if events is not None and cuda_probe_outcomes is not None:
+                    events.append(("cuda_probe", rc))
+                if rc != 0:
+                    return subprocess.CompletedProcess(
+                        argv_list, rc, stdout="", stderr=cuda_probe_error_stderr
+                    )
+                return subprocess.CompletedProcess(
+                    argv_list, 0, stdout="__ECC_CUDA_OK__ count=1 dev=FakeGPU\n", stderr=""
+                )
             if "nohup" in remote_cmd and "/workspace/vast_bootstrap.py" in remote_cmd:
                 if events is not None:
                     events.append(("ssh_launch", remote_cmd))
@@ -1942,3 +1956,526 @@ def test_timestamps_and_heartbeats_appear_during_long_waits(tmp_path, monkeypatc
     assert any("phase=job " in ln for ln in hb_lines), f"No job heartbeat in: {hb_lines}"
     # Total elapsed is ~325s (~5.4 min) -> at least 4 heartbeats emitted (every 60s)
     assert len(hb_lines) >= 4
+
+
+def test_install_vast_ca_bundle_fix_honors_env_and_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ca_file = tmp_path / "proxy_ca.pem"
+    ca_file.write_text("dummy-pem", encoding="utf-8")
+    curl_file = tmp_path / "curl_ca.pem"
+    curl_file.write_text("dummy-curl", encoding="utf-8")
+
+    class FakeVastSession:
+        def __init__(self, server_url: str, *, verify: Any = True, trust_env: bool = True) -> None:
+            self.server_url = server_url
+            self.verify = verify
+            self.trust_env = trust_env
+
+    class FakeModule:
+        VastSession = FakeVastSession
+
+    # Missing env vars -> leaves verify=True unchanged
+    for var in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"):
+        monkeypatch.delenv(var, raising=False)
+    assert vast_launch.install_vast_ca_bundle_fix(FakeModule) is True
+    assert vast_launch.install_vast_ca_bundle_fix(FakeModule) is True  # idempotent
+    assert FakeVastSession("https://console.vast.ai").verify is True
+
+    # REQUESTS_CA_BUNDLE takes priority when file exists
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(ca_file))
+    monkeypatch.setenv("CURL_CA_BUNDLE", str(curl_file))
+    assert FakeVastSession("https://console.vast.ai").verify == str(ca_file)
+
+    # Nonexistent REQUESTS_CA_BUNDLE falls back to existing CURL_CA_BUNDLE
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tmp_path / "missing.pem"))
+    assert FakeVastSession("https://console.vast.ai").verify == str(curl_file)
+
+    # Respects trust_env=False and explicit verify overrides
+    assert FakeVastSession("https://console.vast.ai", trust_env=False).verify is True
+    assert FakeVastSession("https://console.vast.ai", verify="/custom/ca.pem").verify == "/custom/ca.pem"
+
+
+# ======================================================================
+# 8. CUDA driver filtering (--min-cuda) and fail-fast CUDA health guards
+# ======================================================================
+
+
+def test_min_cuda_filters_offers_and_builds_query(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    q = vast_launch.build_offer_query(
+        gpus=["RTX_5090"],
+        num_gpus=1,
+        min_gpu_ram_gb=30.0,
+        min_reliability=0.98,
+        min_inet_down=500.0,
+        disk_gb=80.0,
+        min_cuda=13.2,
+    )
+    assert "cuda_max_good>=13.2" in q
+
+    offers = [
+        _make_offer(1, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.496, cuda_max_good=13.0, disk_space=100.0),
+        _make_offer(2, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.510, cuda_max_good=None, disk_space=100.0),  # type: ignore[arg-type]
+        _make_offer(3, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.602, cuda_max_good=13.3, disk_space=100.0),
+        _make_offer(4, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.580, cuda_max_good=13.2, disk_space=100.0),
+        _make_offer(5, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.450, cuda_max_good=float("nan"), disk_space=100.0),
+        _make_offer(6, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.460, cuda_max_good=True, disk_space=100.0),  # type: ignore[arg-type]
+    ]
+    ranked = vast_launch.filter_and_rank_offers(
+        offers,
+        gpus=["RTX_5090"],
+        num_gpus=1,
+        min_gpu_ram_gb=30.0,
+        min_reliability=0.98,
+        min_inet_down=500.0,
+        disk_gb=80.0,
+        min_cuda=13.2,
+    )
+    assert [o["id"] for o in ranked] == [4, 3]
+    # Verify None / 0.0 min_cuda disables filtering without crashing
+    assert "cuda_max_good" not in vast_launch.build_offer_query(
+        gpus=["RTX_5090"], num_gpus=1, min_gpu_ram_gb=30.0, min_reliability=0.98, min_inet_down=500.0, disk_gb=80.0, min_cuda=None  # type: ignore[arg-type]
+    )
+
+    # CLI plan path honors --min-cuda and prints cuda + dl cost without renting
+    offers[3]["inet_down_cost"] = 0.0052
+    client = FakeVastClient(credit=10.0, offers=offers)
+    rc = vast_launch.main(
+        [
+            "plan",
+            "--nickname", "vast-1",
+            "--gpus", "RTX_5090",
+            "--min-gpu-ram-gb", "30",
+            "--min-inet-down", "500",
+            "--disk-gb", "80",
+            "--min-cuda", "13.2",
+            "--max-dph", "0.7",
+            "--max-hours", "2.0",
+            "--max-usd", "2.0",
+            "--log-file", str(tmp_path / "plan.log"),
+        ],
+        client_factory=lambda _nick: client,
+        secret_store=FakeSecretStore(),
+        ssh_key_path=tmp_path / "ssh" / "id_ed25519",
+    )
+    assert rc == 0
+    assert client.created == []
+    out = capsys.readouterr().out
+    assert "id=4" in out
+    assert "cuda=13.2" in out
+    assert "dl=$0.0052/GB" in out
+    assert "cuda_max_good>=13.2" in (client.search_calls[0]["query"] or "")
+
+
+def test_cuda_probe_failure_destroys_broken_host_and_switches_to_next_offer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    monkeypatch.setenv("TEMP", str(temp_root))
+
+    client = FakeVastClient(
+        credit=10.0,
+        offers=[
+            _make_offer(10, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.50, cuda_max_good=13.0),
+            _make_offer(11, gpu_name="RTX 5090", gpu_ram=32607.0, dph_total=0.60, cuda_max_good=13.3),
+        ],
+    )
+    events: list[tuple[str, Any]] = []
+    clock = FakeClock(events=events)
+    runner, recorded, uploaded = _make_fake_subproc(
+        poll_responses=[
+            subprocess.CompletedProcess(["ssh"], 0, stdout="__ECC_STATUS__ alive=0 exitcode=0\n", stderr="")
+        ],
+        cuda_probe_outcomes=[1, 0],
+        events=events,
+    )
+    rc = vast_launch.main(
+        _default_run_args(
+            tmp_path,
+            **{
+                "--gpus": ["RTX_5090"],
+                "--min-gpu-ram-gb": "30",
+                "--max-hours": "2.0",
+                "--max-usd": "3.0",
+                "--max-dph": "1.0",
+            },
+        ),
+        client_factory=lambda _nick: client,
+        secret_store=FakeSecretStore(),
+        ssh_key_path=tmp_path / "ssh" / "id_ed25519",
+        run_cmd=runner,
+        clock=clock,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == 0
+    assert [c["offer_id"] for c in client.created] == [10, 11]
+    assert client.destroyed == [5000, 5001]
+    # Offer 10 failed CUDA probe -> never uploaded secrets before switching to offer 11
+    scp_events = [e for e in events if e[0] == "scp"]
+    assert len(scp_events) == 1
+    assert ("cuda_probe", 1) in events and ("cuda_probe", 0) in events
+    # Job payload sent to offer 11 enforces require_cuda=True
+    job_bytes = next(v for k, v in uploaded.items() if k.endswith("/_ecc_job.json"))
+    job_payload = json.loads(job_bytes.decode("utf-8"))
+    assert job_payload["require_cuda"] is True
+    assert job_payload["expected_gpus"] == 1
+    out = capsys.readouterr().out
+    assert "Error 804" in out
+
+
+def test_cuda_probe_failure_all_offers_exits_11_and_destroys_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    monkeypatch.setenv("TEMP", str(temp_root))
+
+    client = FakeVastClient(
+        credit=10.0,
+        offers=[
+            _make_offer(10, dph_total=0.50),
+            _make_offer(11, dph_total=0.60),
+        ],
+    )
+    events: list[tuple[str, Any]] = []
+    clock = FakeClock(events=events)
+    runner, _, uploaded = _make_fake_subproc(
+        poll_responses=[],
+        cuda_probe_outcomes=[1, 1],
+        events=events,
+    )
+    rc = vast_launch.main(
+        _default_run_args(tmp_path, **{"--max-offer-tries": "2", "--max-hours": "2.0", "--max-usd": "3.0"}),
+        client_factory=lambda _nick: client,
+        secret_store=FakeSecretStore(),
+        ssh_key_path=tmp_path / "ssh" / "id_ed25519",
+        run_cmd=runner,
+        clock=clock,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == vast_launch.EXIT_NO_OFFER
+    assert client.destroyed == [5000, 5001]
+    assert uploaded == {}
+
+
+def test_bootstrap_aborts_immediately_when_require_cuda_and_cuda_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    job = {
+        "repo": "example-org/example-repo",
+        "branch": "exp/test",
+        "commit": SAMPLE_COMMIT,
+        "project": "demo-proj",
+        "entity": "demo-team",
+        "run_name": "vast-cuda-fail",
+        "account": "vast-1",
+        "gpu": "RTX 5090",
+        "require_cuda": True,
+        "expected_gpus": 1,
+        "cmd": "echo should-never-run",
+        "requirements": "requirements.txt",
+        "install_requirements": True,
+    }
+    paths = _setup_bootstrap_env(tmp_path, monkeypatch, job=job, secrets={"WANDB_API_KEY": FAKE_WANDB_KEY})
+
+    class FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return False
+
+        @staticmethod
+        def device_count() -> int:
+            return 0
+
+    class FakeVersion:
+        cuda = "13.0"
+
+    class FakeTorch:
+        __version__ = "2.14.1+cu130"
+        version = FakeVersion()
+        cuda = FakeCuda()
+
+    monkeypatch.setitem(sys.modules, "torch", FakeTorch())
+    stream_calls: list[Any] = []
+    monkeypatch.setattr(vast_bootstrap, "_run_stream", lambda cmd, **kw: (stream_calls.append(cmd), 0)[1])
+
+    rc = vast_bootstrap.main()
+    out = capsys.readouterr().out
+
+    assert rc == vast_bootstrap.EXIT_CUDA_UNAVAILABLE
+    assert not paths["secrets_path"].exists()
+    assert paths["exitcode_path"].read_text(encoding="utf-8").strip() == str(vast_bootstrap.EXIT_CUDA_UNAVAILABLE)
+    # Only nvidia-smi may run; git clone, pip, and bash user cmd must NEVER run
+    assert not any(
+        isinstance(c, list) and (c[:1] in (["git"], ["bash"]) or "pip" in c) for c in stream_calls
+    )
+    assert "CUDA required" in out
+
+
+def test_bootstrap_succeeds_when_require_cuda_and_cuda_healthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = {
+        "repo": "example-org/example-repo",
+        "branch": "exp/test",
+        "commit": SAMPLE_COMMIT,
+        "project": "demo-proj",
+        "entity": "demo-team",
+        "run_name": "vast-cuda-ok",
+        "account": "vast-1",
+        "gpu": "RTX 5090",
+        "require_cuda": True,
+        "expected_gpus": 1,
+        "cmd": "echo ok",
+        "requirements": "",
+        "install_requirements": False,
+    }
+    paths = _setup_bootstrap_env(tmp_path, monkeypatch, job=job, secrets={"WANDB_API_KEY": FAKE_WANDB_KEY})
+    allocs: list[str] = []
+
+    class FakeProps:
+        total_memory = 32 * (1024**3)
+
+    class FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def device_count() -> int:
+            return 1
+
+        @staticmethod
+        def get_device_name(_i: int) -> str:
+            return "NVIDIA GeForce RTX 5090"
+
+        @staticmethod
+        def get_device_properties(_i: int) -> Any:
+            return FakeProps()
+
+        @staticmethod
+        def is_bf16_supported() -> bool:
+            return True
+
+        @staticmethod
+        def synchronize() -> None:
+            allocs.append("sync")
+
+    class FakeVersion:
+        cuda = "13.2"
+
+    class FakeTorch:
+        __version__ = "2.14.1+cu132"
+        version = FakeVersion()
+        cuda = FakeCuda()
+
+        @staticmethod
+        def zeros(*shape: int, device: str = "cpu") -> list[int]:
+            allocs.append(device)
+            return [0] * shape[0]
+
+    monkeypatch.setitem(sys.modules, "torch", FakeTorch())
+    monkeypatch.setattr(vast_bootstrap, "_run_stream", lambda cmd, **kw: 0)
+    monkeypatch.setattr(vast_bootstrap.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(vast_bootstrap.subprocess, "check_output", lambda cmd, **kw: SAMPLE_COMMIT + "\n")
+
+    rc = vast_bootstrap.main()
+    assert rc == 0
+    assert allocs == ["cuda", "sync"]
+    assert paths["exitcode_path"].read_text(encoding="utf-8").strip() == "0"
+
+
+def test_cuda_probe_retries_once_on_transient_ssh_and_validates_snippet_ast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
+
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    monkeypatch.setenv("TEMP", str(temp_root))
+
+    client = FakeVastClient(credit=10.0, offers=[_make_offer(10, num_gpus=2, dph_total=1.00)])
+    events: list[tuple[str, Any]] = []
+    clock = FakeClock(events=events)
+    runner, recorded, uploaded = _make_fake_subproc(
+        poll_responses=[
+            subprocess.CompletedProcess(["ssh"], 0, stdout="__ECC_STATUS__ alive=0 exitcode=0\n", stderr="")
+        ],
+        cuda_probe_outcomes=[255, 0],
+        events=events,
+    )
+    rc = vast_launch.main(
+        _default_run_args(
+            tmp_path,
+            **{"--num-gpus": "2", "--max-hours": "2.0", "--max-usd": "3.0", "--max-dph": "1.5"},
+        ),
+        client_factory=lambda _nick: client,
+        secret_store=FakeSecretStore(),
+        ssh_key_path=tmp_path / "ssh" / "id_ed25519",
+        run_cmd=runner,
+        clock=clock,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == 0
+    assert len(client.created) == 1
+    assert ("cuda_probe", 255) in events and ("cuda_probe", 0) in events
+    assert ("sleep", 5.0) in events
+    # Verify remote python one-liner parses cleanly as Python AST and checks cuda:1 for 2 GPUs
+    probe_cmd = next(c[-1] for c in recorded if c and Path(c[0]).name.lower() == "ssh" and "__ECC_CUDA_OK__" in c[-1])
+    m = re.search(r'-c "([^"]+)"', probe_cmd)
+    assert m is not None
+    ast.parse(m.group(1))
+    assert "range(1, 2)" in m.group(1)
+    assert "torch.cuda.synchronize()" in m.group(1)
+    job_payload = json.loads(next(v for k, v in uploaded.items() if k.endswith("/_ecc_job.json")).decode("utf-8"))
+    assert job_payload["require_cuda"] is True and job_payload["expected_gpus"] == 2
+
+
+def test_allow_no_cuda_skips_probe_and_disables_bootstrap_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    monkeypatch.setenv("TEMP", str(temp_root))
+
+    client = FakeVastClient(credit=10.0, offers=[_make_offer(10, dph_total=0.50)])
+    events: list[tuple[str, Any]] = []
+    clock = FakeClock(events=events)
+    runner, _, uploaded = _make_fake_subproc(
+        poll_responses=[
+            subprocess.CompletedProcess(["ssh"], 0, stdout="__ECC_STATUS__ alive=0 exitcode=0\n", stderr="")
+        ],
+        cuda_probe_outcomes=[1],  # would fail if probe ran
+        events=events,
+    )
+    args = _default_run_args(tmp_path, **{"--max-hours": "2.0", "--max-usd": "3.0"}) + ["--allow-no-cuda"]
+    rc = vast_launch.main(
+        args,
+        client_factory=lambda _nick: client,
+        secret_store=FakeSecretStore(),
+        ssh_key_path=tmp_path / "ssh" / "id_ed25519",
+        run_cmd=runner,
+        clock=clock,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == 0
+    assert not any(e[0] == "cuda_probe" for e in events)
+    job_payload = json.loads(next(v for k, v in uploaded.items() if k.endswith("/_ecc_job.json")).decode("utf-8"))
+    assert job_payload["require_cuda"] is False
+
+
+def test_budget_limit_during_cuda_probe_destroys_instance_and_exits_13(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp_root = tmp_path / "temp"
+    temp_root.mkdir()
+    monkeypatch.setenv("TEMP", str(temp_root))
+
+    client = FakeVastClient(credit=10.0, offers=[_make_offer(10, dph_total=1.00)])
+    events: list[tuple[str, Any]] = []
+    clock = FakeClock(events=events)
+    base_runner, _, _ = _make_fake_subproc(
+        poll_responses=[],
+        cuda_probe_outcomes=[255, 0],
+        events=events,
+    )
+
+    def slow_probe_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv and Path(argv[0]).name.lower() == "ssh" and "__ECC_CUDA_OK__" in argv[-1]:
+            clock.now += 7200.0  # exhaust --max-hours 1.0 during CUDA probe
+        return base_runner(argv, **kwargs)
+
+    rc = vast_launch.main(
+        _default_run_args(tmp_path, **{"--max-hours": "1.0", "--max-usd": "2.0"}),
+        client_factory=lambda _nick: client,
+        secret_store=FakeSecretStore(),
+        ssh_key_path=tmp_path / "ssh" / "id_ed25519",
+        run_cmd=slow_probe_runner,
+        clock=clock,
+        sleep_fn=clock.sleep,
+    )
+    assert rc == vast_launch.EXIT_LIMIT_HIT
+    assert client.destroyed == [5000]
+    assert client.show_instances() == []
+
+
+def test_bootstrap_aborts_with_16_when_cuda_alloc_raises_or_too_few_gpus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeProps:
+        total_memory = 32 * (1024**3)
+
+    class FakeVersion:
+        cuda = "13.2"
+
+    class FakeCudaRaising:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def device_count() -> int:
+            return 2
+
+        @staticmethod
+        def get_device_name(_i: int) -> str:
+            return "NVIDIA GeForce RTX 5090"
+
+        @staticmethod
+        def get_device_properties(_i: int) -> Any:
+            return FakeProps()
+
+        @staticmethod
+        def is_bf16_supported() -> bool:
+            return True
+
+        @staticmethod
+        def synchronize() -> None:
+            pass
+
+    class FakeTorchRaising:
+        __version__ = "2.14.1+cu132"
+        version = FakeVersion()
+        cuda = FakeCudaRaising()
+
+        @staticmethod
+        def zeros(*_shape: int, device: str = "cpu") -> Any:
+            raise RuntimeError(f"CUDA error: no kernel image available on {device}")
+
+    job = {
+        "repo": "example-org/example-repo",
+        "branch": "exp/test",
+        "commit": SAMPLE_COMMIT,
+        "project": "demo-proj",
+        "entity": "demo-team",
+        "run_name": "vast-cuda-kernel-fail",
+        "account": "vast-1",
+        "gpu": "RTX 5090",
+        "require_cuda": True,
+        "expected_gpus": 2,
+        "cmd": "echo should-never-run",
+        "requirements": "",
+        "install_requirements": False,
+    }
+    paths = _setup_bootstrap_env(tmp_path / "case1", monkeypatch, job=job, secrets={"WANDB_API_KEY": FAKE_WANDB_KEY})
+    monkeypatch.setitem(sys.modules, "torch", FakeTorchRaising())
+    monkeypatch.setattr(vast_bootstrap, "_run_stream", lambda cmd, **kw: 0)
+    assert vast_bootstrap.main() == vast_bootstrap.EXIT_CUDA_UNAVAILABLE
+    assert paths["exitcode_path"].read_text(encoding="utf-8").strip() == str(vast_bootstrap.EXIT_CUDA_UNAVAILABLE)
+
+    # Also abort when device_count() < expected_gpus
+    class FakeCudaOneGpu(FakeCudaRaising):
+        @staticmethod
+        def device_count() -> int:
+            return 1
+
+    class FakeTorchOneGpu(FakeTorchRaising):
+        cuda = FakeCudaOneGpu()
+
+    paths2 = _setup_bootstrap_env(tmp_path / "case2", monkeypatch, job=job, secrets={"WANDB_API_KEY": FAKE_WANDB_KEY})
+    monkeypatch.setitem(sys.modules, "torch", FakeTorchOneGpu())
+    assert vast_bootstrap.main() == vast_bootstrap.EXIT_CUDA_UNAVAILABLE
+    assert paths2["exitcode_path"].read_text(encoding="utf-8").strip() == str(vast_bootstrap.EXIT_CUDA_UNAVAILABLE)
+
+

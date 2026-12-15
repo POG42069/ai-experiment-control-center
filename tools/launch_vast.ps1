@@ -50,6 +50,8 @@ param(
   [double]$MinReliability = 0.98,
   [double]$MinInetDown = 1000,
   [double]$DiskGb = 200,
+  [double]$MinCuda = 0,
+  [switch]$AllowNoCuda,
   [string]$Image = 'vastai/pytorch:@vastai-automatic-tag',
   [double]$MaxDph = 2.5,
   [double]$ReserveUsd = 0.5,
@@ -130,6 +132,12 @@ if ($Label) {
 }
 if ($LogFile) {
   $pyArgs += @('--log-file', $LogFile)
+}
+if ($MinCuda -gt 0) {
+  $pyArgs += @('--min-cuda', $MinCuda.ToString($inv))
+}
+if ($AllowNoCuda) {
+  $pyArgs += '--allow-no-cuda'
 }
 if ($PlanOnly) {
   $pyArgs += '--plan-only'

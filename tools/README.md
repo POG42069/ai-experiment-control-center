@@ -61,7 +61,7 @@ Rents on-demand Vast.ai GPUs (default 80 GB A100/H100) for workloads that exceed
 - **Destroy, never stop:** Vast.ai keeps charging for disk storage while an instance is stopped; **only `destroy` stops all billing**. `vast_launch.py` never calls `stop_instance`; it always calls `destroy_instance` in `finally` (with 3 retries + `show_instances` verification, including on Ctrl-C or errors) and destroys automatically on budget breach (exit `13`) or if SSH is unreachable for >10 min (exit `12`).
 - **Fast-boot image, Python env & new defaults:** Defaults in `vast_launch.py` are `--image vastai/pytorch:@vastai-automatic-tag` (pre-cached on many Vast hosts for faster boot; overridable via `--image`), `--start-timeout-min 10` (was 15), and `--min-remaining-minutes 10`. To support both `vastai/*` venv images (`/venv/main/bin/python`) and `pytorch/pytorch` system-python images, the launcher starts `vast_bootstrap.py` with `/venv/main/bin/python` when executable else `python3`. Inside the instance, `vast_bootstrap.py` installs packages with `sys.executable -m pip --break-system-packages` (preserving image PyTorch) and prepends `dirname(sys.executable)` to child `PATH` so `python`/`python3` resolve to the torch interpreter.
 - **Batched upload, hard timeouts, retries & live heartbeats:** After SSH becomes ready, the launcher runs a 2-probe warm-up (`echo ok`, 10 s apart), stages secrets/job/bootstrap (+ optional monitor wheel) in a temp dir deleted in `finally`, and uploads them in one batched `scp` call with up to 5 retry attempts (10/20/30/45 s backoff, also used for detached launch). Every subprocess has a hard timeout (`ssh-keygen` 30 s, ssh probes 45 s, detached launch 120 s, job poll 60 s, batched `scp` 600 s, cleanup 60 s; timed-out commands are killed, logged, and retried as `rc=124`), and both `ssh` and `scp` pass `-o ServerAliveInterval=15 -o ServerAliveCountMax=4`. Every launcher log line is timestamped `[vast HH:MM:SS]`, and every wait loop emits a heartbeat at least every 60 s (`phase=... elapsed=...m spend≈$.../$...`).
-- **Exit codes:** `0` (or remote job exit code), `10` upfront budget refusal, `11` no matching offer / allocation failed, `12` job lost (SSH unreachable >10 min or PID exited without exitcode), `13` global budget/time limit hit (or remaining budget below `--min-remaining-minutes`), `14` upload exhausted (`UPLOAD_FAILED ...`), `15` unexpected fatal error (single redacted `[vast HH:MM:SS] FATAL <type>: <msg>` line after destroy), `130` Ctrl-C interrupt (after destroy).
+- **Exit codes:** `0` (or remote job exit code), `10` upfront budget refusal, `11` no matching offer / allocation failed, `12` job lost (SSH unreachable >10 min or PID exited without exitcode), `13` global budget/time limit hit (or remaining budget below `--min-remaining-minutes`), `14` upload exhausted (`UPLOAD_FAILED ...`), `15` unexpected fatal error (single redacted `[vast HH:MM:SS] FATAL <type>: <msg>` line after destroy), `16` CUDA required but unavailable inside bootstrap (`EXIT_CUDA_UNAVAILABLE`), `130` Ctrl-C interrupt (after destroy).
 - **Keys & logs outside git:** The dedicated SSH key pair lives at `%LOCALAPPDATA%\ai-ecc\vast\ssh\id_ed25519` (created automatically if missing; never stored in the repo). Local redacted run logs live under `%LOCALAPPDATA%\ai-ecc\vast\logs\` (overridable via `-LogFile`). The Vast API key is stored in Windows Credential Manager (`vast:<nickname>`) and injected in-process only.
 
 ### Setup (one time per machine)
@@ -99,6 +99,84 @@ Rents on-demand Vast.ai GPUs (default 80 GB A100/H100) for workloads that exceed
 - Large `gen_batch_size` is fine on 80 GB (52 sequences per pass for a 9B VLM at 768^2, no OOM), and the project's
   own session deadline (stop + upload partial before `--max-hours`) is a useful second safety net.
 
+### Lessons from the first MoE training smoke (2026-12-13, Qwen3.5-35B-A3B LoRA, 20 steps, exit 0)
+
+- 1x RTX PRO 6000 Blackwell WS 95.6 GB (1.471 USD/h, 8.6 Gb/s down): rent -> SSH ready ~1 min; clone + install +
+  data ~30 s; scorer venv 60 s + scorer self-test 180 s (CPU work on a paid GPU: skip it on long paid runs);
+  72 GB bf16 weights downloaded + loaded in ~2 min on a fast-network host (filter offers by `inet_down`).
+- Blackwell works with the stock `vastai/pytorch` image (torch 2.14.1+cu132): fla 0.6.0 bf16 probe passed,
+  `experts_implementation=grouped_mm` trained fine. `causal_conv1d` still missing (slow conv path).
+- Whole run 20 min wall, credit dropped 0.66 USD vs ~0.49 USD dph x wall (+35%: 72 GB download + 200 GB disk).
+  For short runs the fixed overhead (boot, download, self-test) dominates; keep `--max-usd` headroom >= 35%.
+- Checkpoints went to W&B artifacts before destroy (the project uploads at epoch end and at the last step), so
+  nothing was lost when the instance was destroyed.
+
+### Lessons from two parallel long runs (2026-12-13, two 35B MoE LoRA jobs)
+
+- **Two instances at once work:** each launcher process only manages and destroys its own instance id;
+  `cleanup` is the only multi-instance command and is manual. The budget guard checks each run against the
+  current credit separately, so keep the sum of all `--max-usd` caps below the credit.
+- **Avoid hosts in mainland China.** Twice the cheapest offer was a CN host (1118 Mb/s): `git clone` took ~3 min
+  (seconds elsewhere), `pip install` > 6 min (~30 s elsewhere), and Hugging Face is often blocked there (72 GB
+  model). The launcher has no geo filter yet; `--min-inet-down 2000` excluded those hosts. Also check the
+  `Chosen offer ... geo=` line right after launch, since a plan can pick a different host than the run that follows.
+- **Ctrl-C then closing the terminal tab can kill the launcher before its `finally` destroy completes**: once the
+  instance was still `running` afterwards. After any interrupt, always run `status` and `destroy --id <id>` if needed.
+- Results: 8h53m on 1.484 USD/h + 3h49m on 1.389 USD/h + two aborted CN hosts spent ~19.49 USD vs 18.95 USD
+  `dph x wall` (only +3%: with fast-network hosts the disk/bandwidth overhead is small on long runs).
+- Vast's SSH proxy (`sshN.vast.ai`) intermittently times out a 60 s job poll (seen every 3-6 min on one host near
+  the end); the detached job is unaffected and the next poll succeeds, so the "unreachable" counter stays at 0. Only
+  a continuous 10-min outage makes the launcher declare the job lost and destroy the instance; keep checkpoints on
+  W&B so such a false "lost" costs at most the time since the last upload.
+- **Running behind a local HTTPS / credential proxy (`2026-12-14`):** `vastai` SDK's `VastClient._request` calls
+  `session.send(prep)` directly without `merge_environment_settings`, so it used `https_proxy` while ignoring
+  `REQUESTS_CA_BUNDLE` (`SSLCertVerificationError`). Fixed via `install_vast_ca_bundle_fix()` in `tools/vast_launch.py`
+  and `tools/vast_check.py` so `VastSession` honors `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE` / `SSL_CERT_FILE` cleanly
+  (no-op when unset, works both behind local IDE/corporate proxies and in standalone terminals).
+- **Validate project CLI args locally before renting & watch CPU speed on cheap Vast hosts (`2026-12-14`, ~0.43 USD wasted):**
+  A smoke run exited `2` after 23 min (mis-grouped repeatable `--override` flags) because the project runner spent
+  **17.4 min (`1045s`)** on a CPU self-test on a low-CPU A100 host before the training CLI even parsed its flags.
+  Always validate exact CLI flags locally first, avoid tiny-CPU hosts when running CPU-heavy setup, and skip CPU
+  self-tests on paid GPUs when possible.
+- **Hidden bandwidth fees (`inet_down_cost`, `2026-12-14`, 26B MoE smoke, 25 min, exit 0):**
+  On a fast EU `1x A100 PCIE 80GB` (`$1.258/h`, `7166 Mb/s`), `dph x wall` was `$0.53`, yet total spend was **`$2.48`**
+  because that host charged **`$0.0391/GB` download** (`~56 GB` model + data ≈ `$1.95`, nearly 4x the GPU cost!). Many
+  high-speed US/EU A100 hosts charge `$0.026-$0.039/GB`, while others charge only **`$0.0026-$0.0065/GB`** (`$0.16-$0.39`
+  per 60 GB). `vast_launch.py plan` now prints `dl=$.../GB` alongside `$/h` so high-egress hosts are spotted before renting.
+- **Two parallel long runs on cheap-bandwidth A100s (`2026-12-14`, two 26B MoE jobs, both exit 0):**
+  - Filtering `--gpus A100_PCIE --min-inet-down 800 --max-dph 1.2` landed `$0.842/h` and `$0.989/h` hosts at
+    `$0.0026/GB` download: **8.32h + 7.20h** spent **`$14.43`** actual vs `$14.12` `dph x wall` (only **`+2.2%`**
+    bandwidth/disk overhead across ~120 GB of downloads).
+  - **CPU-heavy eval overhead on paid GPUs:** both hosts spent substantial paid GPU time idle during CPU evaluation
+    (`~31-48 min/epoch` depending on CPU thread contention), pushing wall time `+1.0-1.6h` above pure training
+    estimates. Leave `>= 1.5-2.0h` wall headroom in `--max-hours` when in-loop CPU evaluation is enabled (and pass
+    `--no-score` for inference-only runs).
+  - **Orphaned detached jobs when local watcher is killed:** terminating the local `vast_launch.py` process abruptly
+    leaves the `nohup` remote job running safely, but without any local auto-destroy watchdog. Re-attaching with
+    `_poll_detached_job` + `RunBudget(clock=time.time)` + `destroy_and_verify` (destroying only on normal exit/budget
+    limit, never on local detach) recovered both runs cleanly; promoting this to a native `vast_launch.py attach --id <id>`
+    subcommand is a high-value ECC improvement.
+- **Parallel batch inference on A100 80 GB (`2026-12-14`, two 26B MoE runs, `--no-score`, both exit 0):**
+  - `gen_batch_size=32` fit cleanly in 80 GB (`59.2-59.3 GiB` peak alloc, `66.8 GiB` peak reserved). Two runs
+    (`3h15m` + `2h00m` at `$1.03-$1.08/h`, `dl=$0.004-$0.010/GB`) spent `$6.37` total. Note: shared Vast IPs can trigger
+    Hugging Face's anonymous download warning (`max quota for anonymous downloads`); keep an optional read-only
+    `HF_TOKEN` configured in SecretStore (`huggingface:hf-main`) for heavy download jobs.
+- **Consumer GeForce GPUs (`RTX 5090/4090/3090`) + `CUDA Error 804` silent CPU fallback (`2026-12-15`, ~$1.21 wasted, exit 13):**
+  - Offer #1 timed out SSH after 10 min and was destroyed cleanly; fallback Offer #2 (`RTX 5090`, `$0.530/h`,
+    `cuda_max_good=13.0`) pulled `vastai/pytorch` (`Torch=2.14.1+cu130`) onto a host with driver `580.x`. NVIDIA blocks
+    CUDA forward compatibility on consumer GeForce GPUs (`Error 804: forward compatibility was attempted on non supported
+    HW`), so `torch.cuda.is_available()` returned `False` and `vast_bootstrap.py` logged `Device=CPU VRAM=0.0GB bf16=False`
+    **without aborting**, causing inference to crawl on CPU until `--max-hours 2.0` killed and destroyed the instance.
+  - **Fixed (`2026-12-15`) in `tools/vast_launch.py` & `tools/vast_bootstrap.py`:**
+    1. Added `--min-cuda <ver>` (`cuda_max_good >= ver`) offer filter and exposed `cuda=` + `dl=$.../GB` in `plan` output (use `--min-cuda 13.2` on consumer `RTX 5090/4090` with `vastai/pytorch:@vastai-automatic-tag`).
+    2. Added a pre-upload remote **CUDA health probe** (`_probe_remote_cuda`) right after SSH warm-up: verifies `torch.cuda.is_available()`, `device_count() >= num_gpus`, and a real GPU kernel + `torch.cuda.synchronize()` on every GPU, destroying broken hosts in seconds and automatically switching to the next offer.
+    3. Added defense-in-depth fail-fast in `tools/vast_bootstrap.py` (`EXIT_CUDA_UNAVAILABLE = 16` when `require_cuda=True`, aborting before `git clone`/`pip`/`cmd`; opt-out via `--allow-no-cuda`).
+  - **Verified live (`2026-12-15`, 9B bf16 batch inference on `1x RTX 5090`, `--min-cuda 13.2 --min-inet-down 1000`, exit 0):**
+    Offer #1 timed out SSH at 7 min and was auto-destroyed; Offer #3 (`$0.647/h`, driver `615.71`, `Torch 2.14.1+cu132`,
+    `bf16=True`, `fla 0.6.0` Blackwell probe passed) passed the pre-upload CUDA kernel probe in 5s and completed in
+    `1h35m` (`~$1.30` total actual spend including failed Offer #1 + ~22 GB downloads, auto-destroyed cleanly). Note:
+    on consumer RTX hosts, always inspect `dl=$.../GB` in `plan` (`--min-inet-down 1000` avoided an `$0.0521/GB` host!).
+
 ### Usage examples
 
 Plan only (`$0.00` spent — check balance, cheapest matching offer, and max cost):
@@ -123,4 +201,37 @@ Check active instances and manual cleanup:
 .\.venv\Scripts\python.exe tools\vast_launch.py status --nickname vast-1
 .\.venv\Scripts\python.exe tools\vast_launch.py destroy --id 12345678 --nickname vast-1
 .\.venv\Scripts\python.exe tools\vast_launch.py cleanup --label-prefix ecc- --yes --nickname vast-1
+```
+
+## 3-Tier Storage: HF Hub Hot Storage & Google Drive Cold Archive
+
+Standard storage split across all ML projects:
+- **W&B (Free 5 GB):** telemetry, loss/eval curves, live heartbeats, and `run.summary` ONLY (no heavy checkpoints).
+- **Hugging Face Hub Private (Free 100 GB):** hot storage for active checkpoints, adapters, and predictions across Kaggle, Colab, and Vast (`HF_TOKEN` is forwarded automatically by all three launchers; repos are ALWAYS `private=True`).
+- **Google Drive (Cold Vault):** permanent archive of finished milestones/projects as verified `.tar` archives + `SHA256SUMS.txt`.
+
+One-time setup on a machine (copy a fine-grained write `hf_...` token first; never paste it into chat or CLI):
+
+```powershell
+# 1. Save HF token from clipboard into Windows Credential Manager (ai-ecc / huggingface:hf-main)
+.\.venv\Scripts\python.exe tools\save_hf_key.py
+
+# 2. Propagate HF_TOKEN from keyring into all private Kaggle credentials datasets
+.\.venv\Scripts\python.exe scripts\setup_credentials_dataset.py --add-hf-token --from-keyring
+
+# 3. Read-only health & private storage check (100 GB free private quota + smoke-repo detector)
+.\.venv\Scripts\python.exe tools\hf_check.py [--prefix <project-prefix>] [--json]
+```
+
+Archive finished HF repos or local folders to Google Drive (non-destructive; never deletes from HF):
+
+```powershell
+# Stage 1 (fast local download + .tar + SHA256SUMS.txt, zero Drive API calls):
+.\.venv\Scripts\python.exe tools\archive_to_gdrive.py `
+  --source hf-prefix:<owner>/<project>- --dest-dir C:\path\to\archive_proj --download-only
+
+# Stage 2 (resume & upload verified .tar + manifest to Drive via rclone or gdrive CLI):
+.\.venv\Scripts\python.exe tools\archive_to_gdrive.py `
+  --source hf-prefix:<owner>/<project>- --dest-dir C:\path\to\archive_proj `
+  --backend gdrive --drive-folder-id <DRIVE_FOLDER_ID>
 ```

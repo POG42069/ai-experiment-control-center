@@ -65,6 +65,7 @@ EXIT_SUBPROC_TIMEOUT = 124
 TIMEOUT_SSH_KEYGEN_S = 30.0
 TIMEOUT_GH_AUTH_S = 30.0
 TIMEOUT_SSH_PROBE_S = 45.0
+TIMEOUT_CUDA_PROBE_S = 90.0
 TIMEOUT_SSH_LAUNCH_S = 120.0
 TIMEOUT_SSH_POLL_S = 60.0
 TIMEOUT_SCP_UPLOAD_S = 600.0
@@ -483,6 +484,48 @@ def _budget_sleep(
         budget.check_or_raise(phase)
 
 
+def _resolve_env_ca_bundle() -> str | None:
+    """Return the first existing CA bundle path configured via standard env vars."""
+    for var in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"):
+        val = (os.environ.get(var) or "").strip()
+        if val and os.path.exists(val):
+            return val
+    return None
+
+
+def install_vast_ca_bundle_fix(client_module: Any | None = None) -> bool:
+    """Make ``vastai``'s ``VastSession`` honor ``REQUESTS_CA_BUNDLE`` / ``CURL_CA_BUNDLE`` / ``SSL_CERT_FILE``.
+
+    ``vastai.api.client.VastClient._request`` calls ``session.send(prep)`` directly without
+    ``session.merge_environment_settings()``, so ``requests`` picks up ``https_proxy`` from the
+    environment while ignoring custom CA bundles (causing ``SSLCertVerificationError`` behind
+    local IDE/credential proxies or corporate proxies). Idempotent and no-op when unset.
+    """
+    if client_module is None:
+        try:
+            from vastai.api import client as client_module  # noqa: PLC0415
+        except ImportError:
+            return False
+
+    session_cls = getattr(client_module, "VastSession", None)
+    if session_cls is None:
+        return False
+    orig_init = session_cls.__init__
+    if getattr(orig_init, "_ecc_ca_bundle_patched", False):
+        return True
+
+    def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        if getattr(self, "trust_env", True) and getattr(self, "verify", True) is True:
+            ca_bundle = _resolve_env_ca_bundle()
+            if ca_bundle:
+                self.verify = ca_bundle
+
+    _patched_init._ecc_ca_bundle_patched = True  # type: ignore[attr-defined]
+    session_cls.__init__ = _patched_init
+    return True
+
+
 def _create_real_client(nickname: str, secret_store: Any, secret_bag: list[str]) -> Any:
     api_key = secret_store.get("vast", nickname)
     if not api_key:
@@ -492,6 +535,7 @@ def _create_real_client(nickname: str, secret_store: Any, secret_bag: list[str])
         )
     secret_bag.append(api_key)
     os.environ["VAST_API_KEY"] = api_key
+    install_vast_ca_bundle_fix()
     from vastai import VastAI  # noqa: PLC0415
 
     return VastAI(raw=True, quiet=True)
@@ -515,6 +559,7 @@ def build_offer_query(
     min_reliability: float,
     min_inet_down: float,
     disk_gb: float,
+    min_cuda: float = 0.0,
 ) -> str:
     cleaned = [g.strip() for g in gpus if g.strip()]
     parts: list[str] = []
@@ -533,6 +578,9 @@ def build_offer_query(
             "verified=true",
         ]
     )
+    min_cuda_f = float(min_cuda or 0.0)
+    if min_cuda_f > 0.0:
+        parts.append(f"cuda_max_good>={min_cuda_f:g}")
     return " ".join(parts)
 
 
@@ -545,9 +593,11 @@ def filter_and_rank_offers(
     min_reliability: float,
     min_inet_down: float,
     disk_gb: float,
+    min_cuda: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Client-side filter & sort offers by ascending ``dph_total``."""
     allowed_gpus = {_normalize_gpu_name(g) for g in gpus if g.strip()}
+    min_cuda_f = float(min_cuda or 0.0)
     matched: list[dict[str, Any]] = []
     for offer in offers:
         if not isinstance(offer, dict):
@@ -568,6 +618,15 @@ def filter_and_rank_offers(
             continue
         if float(offer.get("disk_space") or 0.0) < float(disk_gb) - _EPS:
             continue
+        if min_cuda_f > 0.0:
+            cuda_raw = offer.get("cuda_max_good")
+            if cuda_raw is None or isinstance(cuda_raw, bool):
+                continue
+            try:
+                if not (float(cuda_raw) >= min_cuda_f - _EPS):
+                    continue
+            except (TypeError, ValueError):
+                continue
         if "rentable" in offer and not bool(offer["rentable"]):
             continue
         if "verified" in offer:
@@ -628,7 +687,7 @@ def evaluate_budget_guard(
         return (
             False,
             EXIT_NO_OFFER,
-            "No offers match the requested GPU, VRAM, reliability, network, and disk filters.",
+            "No offers match the requested GPU, VRAM, CUDA, reliability, network, and disk filters.",
             [],
         )
 
@@ -1075,6 +1134,81 @@ def _warmup_ssh_proxy(
     return True
 
 
+def _probe_remote_cuda(
+    *,
+    ssh_key_path: Path,
+    host: str,
+    port: int,
+    expected_gpus: int,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+    sleep_fn: Callable[[float], None],
+    emit: Callable[[str], None],
+    redact: Callable[[str], str] | None = None,
+    budget: RunBudget | None = None,
+) -> bool:
+    """Verify PyTorch can initialize CUDA and allocate on every GPU before uploading secrets.
+
+    Catches consumer GeForce forward-compat failures (e.g. CUDA Error 804) in seconds so the
+    caller can destroy the broken host immediately and switch to the next offer.
+    Retries once only on transient SSH/timeout exit codes (124, 255).
+    """
+    min_gpus = max(1, int(expected_gpus))
+    py_snippet = (
+        "import sys, torch; "
+        "n = torch.cuda.device_count() if torch.cuda.is_available() else 0; "
+        f"n >= {min_gpus} or sys.exit("
+        "f'CUDA unavailable (torch={torch.__version__}, cuda={torch.version.cuda}, count={n})'); "
+        "(torch.zeros(1, device='cuda') + 1).item(); "
+        f"[(torch.zeros(1, device=f'cuda:{{i}}') + 1).item() for i in range(1, {min_gpus})]; "
+        "torch.cuda.synchronize(); "
+        "print(f'__ECC_CUDA_OK__ count={n} dev={torch.cuda.get_device_name(0)}')"
+    )
+    remote_cmd = (
+        '{ P=/venv/main/bin/python; [ -x "$P" ] || P=python3; '
+        f'"$P" -c "{py_snippet}"; }}'
+    )
+    argv = [*_ssh_base_args(ssh_key_path, host, port), remote_cmd]
+    max_attempts = 2
+    for attempt in range(1, max_attempts + 1):
+        if budget is not None:
+            budget.check_or_raise("warmup")
+            budget.maybe_emit_heartbeat("warmup", emit)
+        res = _exec_cmd(
+            run_cmd,
+            argv,
+            timeout=TIMEOUT_CUDA_PROBE_S,
+            op_name=f"ssh CUDA health probe ({host}:{port})",
+            emit=emit,
+            redact=redact,
+            budget=budget,
+            phase="warmup",
+        )
+        if res.returncode == 0 and "__ECC_CUDA_OK__" in (res.stdout or ""):
+            ok_line = next(
+                (ln.strip() for ln in (res.stdout or "").splitlines() if "__ECC_CUDA_OK__" in ln),
+                "__ECC_CUDA_OK__",
+            )
+            emit(f"CUDA health probe passed ({host}:{port}): {ok_line}")
+            return True
+        tail = _short_output_tail(res, redact=redact)
+        detail = f": {tail}" if tail else ""
+        if res.returncode in (EXIT_SUBPROC_TIMEOUT, 255) and attempt < max_attempts:
+            emit(
+                f"WARNING: CUDA health probe SSH/timeout error (attempt {attempt}/{max_attempts}, "
+                f"rc={res.returncode}){detail}; retrying in 5s..."
+            )
+            _budget_sleep(5.0, phase="warmup", budget=budget, sleep_fn=sleep_fn, emit=emit)
+            continue
+        emit(
+            f"ERROR: CUDA health probe failed on {host}:{port} "
+            f"(expected_gpus={min_gpus}, rc={res.returncode}){detail}"
+        )
+        if budget is not None:
+            budget.check_or_raise("warmup")
+        return False
+    return False
+
+
 def _assemble_job_secrets(
     secret_store: Any,
     wandb_key_name: str,
@@ -1143,12 +1277,26 @@ def _format_plan_lines(
         dph = float(offer["dph_total"])
         est_max = dph * max_hours
         ram_gb = float(offer.get("gpu_ram") or 0.0) / 1024.0
+        cuda_part = ""
+        if offer.get("cuda_max_good") is not None:
+            try:
+                cuda_part = f"  cuda={float(offer['cuda_max_good']):g}"
+            except (TypeError, ValueError):
+                cuda_part = f"  cuda={offer['cuda_max_good']}"
+        dl_part = ""
+        if offer.get("inet_down_cost") is not None:
+            try:
+                dl_part = f"  dl=${float(offer['inet_down_cost']):.4f}/GB"
+            except (TypeError, ValueError):
+                pass
         lines.append(
             f"Chosen offer : id={offer.get('id')}  {offer.get('num_gpus', 1)}x {offer.get('gpu_name')} "
             f"({ram_gb:.1f}GB VRAM)  rel={float(offer.get('reliability') or 0.0):.3f}  "
-            f"down={float(offer.get('inet_down') or 0.0):.0f}Mb/s  geo={offer.get('geolocation', '?')}"
+            f"down={float(offer.get('inet_down') or 0.0):.0f}Mb/s{cuda_part}  geo={offer.get('geolocation', '?')}"
         )
-        lines.append(f"Rate / Cost  : ${dph:.3f}/h  -> estimated max cost = ${est_max:.2f} (for {max_hours:g}h)")
+        lines.append(
+            f"Rate / Cost  : ${dph:.3f}/h{dl_part}  -> estimated max cost = ${est_max:.2f} (for {max_hours:g}h)"
+        )
     else:
         lines.append("Chosen offer : NONE")
     lines.append("=" * 64)
@@ -1484,6 +1632,7 @@ def _cmd_plan_or_run(
 
                 credit, balance, available_credit = read_available_credit(client)
 
+                min_cuda = float(getattr(args, "min_cuda", 0.0) or 0.0)
                 query = build_offer_query(
                     gpus=args.gpus,
                     num_gpus=args.num_gpus,
@@ -1491,6 +1640,7 @@ def _cmd_plan_or_run(
                     min_reliability=args.min_reliability,
                     min_inet_down=args.min_inet_down,
                     disk_gb=args.disk_gb,
+                    min_cuda=min_cuda,
                 )
                 raw_offers = _parse_json_maybe(
                     client.search_offers(
@@ -1509,6 +1659,7 @@ def _cmd_plan_or_run(
                     min_reliability=args.min_reliability,
                     min_inet_down=args.min_inet_down,
                     disk_gb=args.disk_gb,
+                    min_cuda=min_cuda,
                 )
 
                 min_rem_min = float(getattr(args, "min_remaining_minutes", DEFAULT_MIN_REMAINING_MINUTES))
@@ -1570,8 +1721,11 @@ def _cmd_plan_or_run(
                     heartbeat_interval_s=HEARTBEAT_INTERVAL_S,
                 )
 
-                # Rent cheapest eligible offer; retry next eligible offer on creation/start/warmup failure
+                # Rent cheapest eligible offer; retry next eligible offer on creation/start/warmup/CUDA failure
                 max_tries = max(1, int(args.max_offer_tries))
+                require_cuda = bool(
+                    int(args.num_gpus) > 0 and not bool(getattr(args, "allow_no_cuda", False))
+                )
                 chosen_offer: dict[str, Any] | None = None
                 ssh_host = ""
                 ssh_port = 0
@@ -1666,6 +1820,23 @@ def _cmd_plan_or_run(
                         active_instance_id = None
                         continue
 
+                    if require_cuda and not _probe_remote_cuda(
+                        ssh_key_path=key_path,
+                        host=cand_host,
+                        port=cand_port,
+                        expected_gpus=int(args.num_gpus),
+                        run_cmd=run_cmd,
+                        sleep_fn=sleep_fn,
+                        emit=emit,
+                        redact=redact,
+                        budget=budget,
+                    ):
+                        emit(f"Destroying instance {active_instance_id} after CUDA health probe failure...")
+                        if destroy_and_verify(client, active_instance_id, sleep_fn=sleep_fn, emit=emit):
+                            budget.record_instance_destroyed(active_instance_id)
+                        active_instance_id = None
+                        continue
+
                     chosen_offer = offer
                     ssh_host = cand_host
                     ssh_port = cand_port
@@ -1697,6 +1868,8 @@ def _cmd_plan_or_run(
                     "account": str(args.nickname).strip(),
                     "gpu": str(chosen_offer.get("gpu_name") or ""),
                     "instance_id": active_instance_id,
+                    "require_cuda": require_cuda,
+                    "expected_gpus": int(args.num_gpus),
                     "cmd": str(args.cmd).strip(),
                     "requirements": "" if args.no_requirements else str(args.requirements or ""),
                     "install_requirements": not bool(args.no_requirements),
@@ -1833,6 +2006,8 @@ def _add_run_arguments(parser: argparse.ArgumentParser, *, required_job: bool) -
     parser.add_argument("--min-reliability", type=float, default=0.98, help="Minimum host reliability (0..1).")
     parser.add_argument("--min-inet-down", type=float, default=1000.0, help="Minimum download speed in Mb/s.")
     parser.add_argument("--disk-gb", type=float, default=200.0, help="Disk size in GB.")
+    parser.add_argument("--min-cuda", type=float, default=0.0, help="Minimum host cuda_max_good version (0 = disabled; e.g. 13.2 for consumer RTX GPUs with vastai/pytorch cu130).")
+    parser.add_argument("--allow-no-cuda", action="store_true", help="Disable fail-fast CUDA health probes (only for CPU-only debugging).")
     parser.add_argument("--image", default=DEFAULT_IMAGE, help="Docker image to launch.")
     parser.add_argument("--max-dph", type=float, default=2.5, help="Maximum $/hour total price ceiling.")
     parser.add_argument("--max-hours", type=float, required=True, help="REQUIRED wall-time limit in hours.")

@@ -121,7 +121,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="in full rotate mode, also read HF_TOKEN from clipboard after the GitHub token",
     )
+    ap.add_argument(
+        "--from-keyring",
+        action="store_true",
+        help="read HF_TOKEN from ECC SecretStore (huggingface:<--hf-nickname>) instead of clipboard",
+    )
+    ap.add_argument(
+        "--hf-nickname",
+        default="hf-main",
+        help="SecretStore nickname under 'huggingface' when --from-keyring is set (default: hf-main)",
+    )
     a = ap.parse_args(argv)
+
+    if a.from_keyring and not (a.add_hf_token or a.hf_token):
+        print("ERROR: --from-keyring requires --add-hf-token or --hf-token.")
+        return 2
 
     svc = build_service()
     launch = build_launch_service(svc)
@@ -135,9 +149,19 @@ def main(argv: list[str] | None = None) -> int:
         if not kaggle:
             print("Need >=1 Kaggle account.")
             return 1
-        hf_token = _prompt_hf_token()
-        if hf_token is None:
-            return 1
+        if a.from_keyring:
+            hf_token = secrets.get("huggingface", a.hf_nickname) or ""
+            if not _is_valid_hf_token(hf_token):
+                print(
+                    f"Missing or invalid Hugging Face token at huggingface:{a.hf_nickname} in ECC SecretStore "
+                    "(run tools\\save_hf_key.py first)."
+                )
+                return 1
+            print(f"Hugging Face token read from keyring (huggingface:{a.hf_nickname}, {len(hf_token)} chars).")
+        else:
+            hf_token = _prompt_hf_token()
+            if hf_token is None:
+                return 1
 
         rc_all = 0
         for nick in kaggle:
@@ -210,6 +234,17 @@ def main(argv: list[str] | None = None) -> int:
         print("Need >=1 Kaggle account and a stored W&B key (add_account.py --platform wandb).")
         return 1
 
+    hf_token_prefetched: str | None = None
+    if a.hf_token and a.from_keyring:
+        hf_token_prefetched = secrets.get("huggingface", a.hf_nickname) or ""
+        if not _is_valid_hf_token(hf_token_prefetched):
+            print(
+                f"Missing or invalid Hugging Face token at huggingface:{a.hf_nickname} in ECC SecretStore "
+                "(run tools\\save_hf_key.py first)."
+            )
+            return 1
+        print(f"Hugging Face token read from keyring (huggingface:{a.hf_nickname}, {len(hf_token_prefetched)} chars).")
+
     input("Copy your GitHub fine-grained token (github_pat_...) to the clipboard, then press Enter... ")
     gh_token = _clipboard()
     if not gh_token.startswith(("github_pat_", "ghp_")) or any(c.isspace() for c in gh_token):
@@ -220,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     payload: dict[str, Any] = {"WANDB_API_KEY": wandb_key, "GITHUB_TOKEN": gh_token}
     secret_values = [wandb_key, gh_token]
     if a.hf_token:
-        hf_token = _prompt_hf_token()
+        hf_token = hf_token_prefetched if hf_token_prefetched is not None else _prompt_hf_token()
         if hf_token is None:
             return 1
         payload = merge_credentials(payload, {"HF_TOKEN": hf_token})

@@ -15,7 +15,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ecc.secrets import SecretStore  # noqa: E402
+from vast_launch import install_vast_ca_bundle_fix  # noqa: E402
 
 
 def main() -> int:
@@ -33,6 +35,7 @@ def main() -> int:
         print(f"No Vast key found for vast:{args.nickname}")
         return 1
     os.environ["VAST_API_KEY"] = key
+    install_vast_ca_bundle_fix()
     from vastai import VastAI  # noqa: E402
 
     vast = VastAI(raw=True, quiet=True)

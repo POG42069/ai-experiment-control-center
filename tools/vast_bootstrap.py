@@ -33,6 +33,7 @@ WORK_DIR = Path("/workspace/work")
 EXITCODE_PATH = Path("/workspace/ecc_job.exitcode")
 REQ_MARKER_PATH = Path("/tmp/.ecc_req_sha256")
 WANDB_CACHE_DIR = Path("/tmp/wandb-cache")
+EXIT_CUDA_UNAVAILABLE = 16
 
 REDACTED = "[REDACTED]"
 _INLINE_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -162,6 +163,8 @@ def _run_bootstrap(redact_holder: list[Callable[[str], str]]) -> int:
     run_name = str(job["run_name"]).strip()
     account = str(job["account"]).strip()
     gpu_req = str(job.get("gpu") or "").strip()
+    require_cuda = bool(job.get("require_cuda", False))
+    expected_gpus = max(1, int(job.get("expected_gpus") or 1))
     cmd = str(job["cmd"]).strip()
     requirements = str(job.get("requirements") or "").strip()
     install_requirements = bool(job.get("install_requirements", True))
@@ -178,24 +181,48 @@ def _run_bootstrap(redact_holder: list[Callable[[str], str]]) -> int:
     except FileNotFoundError:
         _log("nvidia-smi not found on PATH.", redact)
 
+    cuda_healthy = False
+    cuda_err = ""
     try:
         import torch  # type: ignore[import-not-found]
 
         cuda_ok = bool(torch.cuda.is_available())
-        dev = torch.cuda.get_device_name(0) if cuda_ok else "CPU"
+        dev_count = int(torch.cuda.device_count()) if cuda_ok else 0
+        dev = torch.cuda.get_device_name(0) if cuda_ok and dev_count > 0 else "CPU"
         vram_gb = (
             torch.cuda.get_device_properties(0).total_memory / (1024**3)
-            if cuda_ok
+            if cuda_ok and dev_count > 0
             else 0.0
         )
-        bf16_ok = bool(torch.cuda.is_bf16_supported()) if cuda_ok else False
+        bf16_ok = bool(torch.cuda.is_bf16_supported()) if cuda_ok and dev_count > 0 else False
         _log(
             f"Python={sys.version.split()[0]} Torch={torch.__version__} "
-            f"CUDA={torch.version.cuda} Device={dev} VRAM={vram_gb:.1f}GB bf16={bf16_ok}",
+            f"CUDA={torch.version.cuda} GPUs={dev_count} Device={dev} VRAM={vram_gb:.1f}GB bf16={bf16_ok}",
             redact,
         )
+        if cuda_ok and dev_count >= expected_gpus:
+            if require_cuda:
+                _ = torch.zeros(1, device="cuda")
+                for gpu_idx in range(1, expected_gpus):
+                    _ = torch.zeros(1, device=f"cuda:{gpu_idx}")
+                torch.cuda.synchronize()
+            cuda_healthy = True
+        else:
+            cuda_err = (
+                f"torch={torch.__version__} cuda={torch.version.cuda} "
+                f"is_available={cuda_ok} device_count={dev_count} expected_gpus={expected_gpus}"
+            )
     except Exception as exc:  # noqa: BLE001
+        cuda_err = f"{type(exc).__name__}: {exc}"
         _log(f"Torch probe note: {exc}", redact)
+
+    if require_cuda and not cuda_healthy:
+        _log(
+            f"ERROR: CUDA required (expected_gpus={expected_gpus}) but unavailable "
+            f"({cuda_err or 'unknown error'}) -- aborting before clone/pip/command.",
+            redact,
+        )
+        return EXIT_CUDA_UNAVAILABLE
 
     try:
         disk = shutil.disk_usage(WORKSPACE_DIR)
